@@ -1,0 +1,207 @@
+//
+//  RealSystemsView.swift
+//  ePhone
+//
+//  Shows the real system of each brand, the owner's own download page and
+//  what a virtual phone can do with it. No file is downloaded here.
+//
+
+import SwiftUI
+
+struct RealSystemsView: View {
+    let selectedBrand: PhoneBrand
+    @Environment(\.presentationMode) private var presentationMode
+
+    private var orderedBrands: [PhoneBrand] {
+        RealSystemsCatalog.orderedBrands(selected: selectedBrand)
+    }
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                background
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        header
+                        ForEach(orderedBrands) { brand in
+                            brandSection(brand)
+                        }
+                        footer
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
+                }
+            }
+            .navigationTitle("Real systems")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") { presentationMode.wrappedValue.dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+        .appAppearance()
+    }
+
+    private var background: some View {
+        ZStack {
+            Color.appBackground
+            RadialGradient(colors: [Color.orange.opacity(0.12), Color.clear],
+                           center: .topTrailing, startRadius: 10, endRadius: 520)
+        }
+        .ignoresSafeArea()
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ZStack {
+                Circle()
+                    .fill(Color.orange.opacity(0.14))
+                    .frame(width: 46, height: 46)
+                Image(systemName: "shippingbox.fill")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(.orange.opacity(0.9))
+            }
+
+            Text("The real image, and where it lives")
+                .font(.system(size: 20, weight: .heavy, design: .rounded))
+                .foregroundColor(.appText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Every brand here has a real system. This list opens the page that publishes each one, so you can read about its source and licence.")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundColor(.appText.opacity(0.5))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func brandSection(_ brand: PhoneBrand) -> some View {
+        let note = RealSystemsCatalog.notes(for: brand)
+        let sources = RealSystemsCatalog.sources(for: brand)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(BrandTheme.accent(brand).opacity(0.15))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: brand.symbolName)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(BrandTheme.accent(brand))
+                }
+                Text(brand.displayName)
+                    .font(.system(size: 13, weight: .heavy, design: .rounded))
+                    .foregroundColor(.appText.opacity(0.92))
+                Spacer(minLength: 0)
+            }
+
+            if let note = note {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(note.headline)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundColor(.appText.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(note.note)
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundColor(.appText.opacity(0.45))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            ForEach(sources) { source in
+                sourceRow(source)
+            }
+        }
+        .padding(.bottom, 4)
+    }
+
+    private func sourceRow(_ source: RealSystemSource) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Text(source.system)
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(.appText.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Text(source.status.label.uppercased())
+                    .font(.system(size: 6.5, weight: .heavy, design: .rounded))
+                    .foregroundColor(Color(hex: source.status.colorHex))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color(hex: source.status.colorHex).opacity(0.1)))
+                    .lineLimit(1)
+            }
+
+            Text("\(source.sourceName) · \(source.license)")
+                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                .foregroundColor(.appText.opacity(0.42))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(source.detail)
+                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                .foregroundColor(.appText.opacity(0.5))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let url = source.url {
+                Link(destination: url) {
+                    HStack(spacing: 5) {
+                        Text("Open the source page")
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundColor(.appLink)
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color.appCard)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .stroke(Color.appStroke, lineWidth: 0.7)
+                )
+        )
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("WHY THIS LIST IS SHORT")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .tracking(1.5)
+                .foregroundColor(.appText.opacity(0.35))
+
+            Text("Every phone system expects the hardware it was built for. ePhone gives each brand its own real system files: QuantumOS on Xubit; LineageOS 24 on Pixel; One UI 8, HyperOS 2, OxygenOS 16, ColorOS 16, HiOS 15, XOS 14 and Xperia UI 13 GSIs on the Galaxy, Redmi, OnePlus, OPPO, Tecno, Infinix and Sony tiles; OpenHarmony 7.0 on Huawei; Ubuntu Touch on Linux; LuneOS webOS on Palm; BlackBerry 10 on BlackBerry; Windows 10 Mobile 14393 on Windows Phone; iPhone OS 3.1.3 on the iPhone; Firefox OS 1.3 on Alcatel; Fire OS 8.3.3.8 on the Fire tile. Meta's Horizon OS is a Quest VR system: the Meta tile has no phone image and points to the community projects: Metaport and RVR on a phone, and Prism, EmuXR2 and OcuBox on a computer. Every QEMU tile, including Alcatel and the Fire tile, has its own Guest RAM slider.")
+                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                .foregroundColor(.appText.opacity(0.45))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Links checked 29 December 2026. ePhone opens these pages and never mirrors the files.")
+                .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                .foregroundColor(.appText.opacity(0.3))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.appCard)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.orange.opacity(0.12), lineWidth: 0.7)
+                )
+        )
+    }
+}
+
+#if DEBUG
+struct RealSystemsView_Previews: PreviewProvider {
+    static var previews: some View {
+        RealSystemsView(selectedBrand: .samsung)
+            .preferredColorScheme(.dark)
+    }
+}
+#endif

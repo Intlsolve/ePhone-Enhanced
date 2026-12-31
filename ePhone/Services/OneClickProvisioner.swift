@@ -1,0 +1,913 @@
+//
+//  OneClickProvisioner.swift
+//  ePhone
+//
+//  Runs the five-step one-click pipeline:
+//    1. create the device folder
+//    2. download the firmware with live progress
+//    3. extract the archive and create virtual disks
+//    4. install the brand specific boot files
+//    5. write instance.json and mark the device provisioned
+//
+
+import Foundation
+import CryptoKit
+
+enum ProvisionError: LocalizedError {
+    case checksumMismatch(expected: String, actual: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .checksumMismatch(let expected, let actual):
+            return "The image checksum does not match. Expected \(expected), got \(actual). The download was removed; try again."
+        }
+    }
+}
+
+final class OneClickProvisioner: NSObject, ObservableObject {
+
+    enum Phase: String, Equatable {
+        case idle
+        case preparing
+        case downloading
+        case extracting
+        case installing
+        case finalizing
+        case completed
+        case failed
+
+        var title: String {
+            switch self {
+            case .idle: return "Ready"
+            case .preparing: return "Step 1 of 5 · Device folder"
+            case .downloading: return "Step 2 of 5 · Downloading firmware"
+            case .extracting: return "Step 3 of 5 · Extracting and building disks"
+            case .installing: return "Step 4 of 5 · Installing boot files"
+            case .finalizing: return "Step 5 of 5 · Finalizing"
+            case .completed: return "Setup finished"
+            case .failed: return "Setup failed"
+            }
+        }
+
+        var isBusy: Bool {
+            switch self {
+            case .preparing, .downloading, .extracting, .installing, .finalizing:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var progress: Double = 0
+    @Published private(set) var statusText = "Choose a brand and preset to create an ePhone."
+    @Published private(set) var detailText = ""
+    @Published private(set) var speedText = ""
+    @Published private(set) var createdInstance: VirtualPhoneInstance?
+    @Published private(set) var errorMessage: String?
+
+    private let workQueue = DispatchQueue(label: "com.ephone.provisioner", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var cancelled = false
+    /// Numbers each pipeline run. A new run bumps it, so old work can never
+    /// publish into the fresh sheet or reuse a cancelled run.
+    private var runID = 0
+    /// Token of the pipeline that is allowed to publish updates.
+    private var publishingToken: Int?
+    private var downloader: FirmwareDownloader?
+
+    var isBusy: Bool { phase.isBusy }
+
+    // MARK: - Public API
+
+    /// Starts the one-click pipeline for a new device.
+    func createPhone(name: String,
+                     brand: PhoneBrand,
+                     preset: FirmwareCatalogItem,
+                     ramMB: Int,
+                     storageGB: Int) {
+        let token = beginRun()
+        publishIdleState()
+
+        workQueue.async { [weak self] in
+            self?.runPipeline(name: name,
+                              brand: brand,
+                              preset: preset,
+                              ramMB: ramMB,
+                              storageGB: storageGB,
+                              downloadLink: preset.downloadURL,
+                              localFile: nil,
+                              token: token)
+        }
+    }
+
+    /// Starts the pipeline with a local firmware file picked by the user.
+    func importLocalFile(_ sourceURL: URL,
+                         name: String,
+                         brand: PhoneBrand,
+                         preset: FirmwareCatalogItem,
+                         ramMB: Int,
+                         storageGB: Int) {
+        let token = beginRun()
+        publishIdleState()
+
+        workQueue.async { [weak self] in
+            self?.runPipeline(name: name,
+                              brand: brand,
+                              preset: preset,
+                              ramMB: ramMB,
+                              storageGB: storageGB,
+                              downloadLink: nil,
+                              localFile: sourceURL,
+                              token: token)
+        }
+    }
+
+    /// Cancels the running pipeline.
+    func cancel() {
+        setCancelled(true)
+        cancelDownloader()
+        // The cancelled flag is already set, so this one update must bypass
+        // the cancel gate to reach the sheet.
+        publishCurrent(ignoreCancelled: true) {
+            self.statusText = "Cancelling..."
+        }
+    }
+
+    /// Starts a new run token. Old work from a previous token is ignored.
+    private func beginRun() -> Int {
+        stateLock.lock()
+        runID += 1
+        cancelled = false
+        publishingToken = nil
+        let token = runID
+        stateLock.unlock()
+        return token
+    }
+
+    // MARK: - Downloader ownership
+
+    // `downloader` is read on the main thread (cancel, reset) and written on
+    // the work queue, so every access goes through stateLock.
+
+    /// Stores the active downloader under the lock and cancels any older one.
+    private func setDownloader(_ newValue: FirmwareDownloader?) {
+        stateLock.lock()
+        let old = downloader
+        downloader = newValue
+        stateLock.unlock()
+        if old !== newValue {
+            old?.cancel()
+        }
+    }
+
+    /// Clears the stored downloader without cancelling it.
+    private func clearDownloader(_ expected: FirmwareDownloader? = nil) {
+        stateLock.lock()
+        if expected == nil || downloader === expected {
+            downloader = nil
+        }
+        stateLock.unlock()
+    }
+
+    /// Stops and clears the active downloader.
+    private func cancelDownloader() {
+        stateLock.lock()
+        let active = downloader
+        downloader = nil
+        stateLock.unlock()
+        active?.cancel()
+    }
+
+    private func publishIdleState() {
+        publish {
+            self.phase = .idle
+            self.progress = 0
+            self.statusText = "Choose a brand and preset to create an ePhone."
+            self.detailText = ""
+            self.speedText = ""
+            self.createdInstance = nil
+            self.errorMessage = nil
+        }
+    }
+
+    /// Returns the screen to its ready state after the user cancels a run, so
+    /// a user cancel never shows a "Setup stopped" error.
+    private func publishCancelledState() {
+        publishCurrent(ignoreCancelled: true) {
+            self.phase = .idle
+            self.progress = 0
+            self.statusText = "Choose a brand and preset to create an ePhone."
+            self.detailText = ""
+            self.speedText = ""
+            self.createdInstance = nil
+            self.errorMessage = nil
+        }
+    }
+
+    // MARK: - Pipeline
+
+    private func runPipeline(name: String,
+                             brand: PhoneBrand,
+                             preset: FirmwareCatalogItem,
+                             ramMB: Int,
+                             storageGB: Int,
+                             downloadLink: String?,
+                             localFile: URL?,
+                             token: Int) {
+        stateLock.lock()
+        publishingToken = token
+        stateLock.unlock()
+
+        let id = UUID()
+        let directory = AppPaths.directory(for: id)
+        // Downloaded archives are deleted as soon as they unpack, so a
+        // failure only has to remove the device folder.
+
+        do {
+            // Step 1: folder.
+            setPhase(.preparing, progress: 0.02,
+                     status: "Creating an isolated device folder",
+                     detail: "ePhones/\(id.uuidString)")
+            try AppPaths.ensureDirectory(directory)
+            // Remove the folder that older builds kept archives in, so the
+            // space is free before the space check below.
+            ArchiveCacheCleanup.removeLegacyFolder()
+            try checkCancelled(token: token)
+            // Marker for a folder that is still being set up. A launch sweep
+            // removes marker folders left behind by a killed app.
+            try? Data().write(to: directory.appendingPathComponent(".inprogress"), options: .atomic)
+
+            // Every profile now reads the guest RAM from the instance through
+            // GuestResources, capped by the iPhone headroom, so the library
+            // card, the RAM editor and the QEMU arguments all agree.
+            let isLinuxImport = brand == .linux && (localFile != nil || downloadLink != preset.downloadURL)
+            var instance = VirtualPhoneInstance(id: id,
+                                                name: name,
+                                                brand: brand,
+                                                presetName: isLinuxImport ? "Linux / Imported disk" : preset.title,
+                                                ramMB: ramMB,
+                                                storageGB: storageGB,
+                                                diskImagePath: AppPaths.relativePath(for: directory.appendingPathComponent("system.img")),
+                                                snapshotPath: AppPaths.relativePath(for: directory.appendingPathComponent("userdata.qcow2")),
+                                                isProvisioned: false,
+                                                createdAt: Date())
+
+            // Step 2: obtain the firmware.
+            // Check the peak usage plus a 256 MB margin before the first
+            // download starts. The peak holds the payload archive and its
+            // unpacked files, the extra files and, for a base preset, the
+            // LineageOS archive (1,071 MB) and its unpacked disks
+            // (2,128 MB). Without the base terms a GSI setup could start with
+            // too little space and fail partway through unpacking with a
+            // write error. Each archive is deleted as soon as it unpacks, so
+            // that space comes back during setup and nothing stays.
+            // A local import or a custom link does not use the catalogue
+            // file, so the catalogue sizes do not apply to it. The extractors
+            // still report a full disk when they write.
+            let usesCatalogLink = localFile == nil && downloadLink == preset.downloadURL
+            if usesCatalogLink {
+                let needed = preset.setupRequiredBytes
+                let free = AppPaths.freeSpaceBytes()
+                if free > 0, free < needed {
+                    throw ArchiveError.noSpaceNeeded(requiredBytes: needed, freeBytes: free)
+                }
+            }
+            // The Linux tile has one catalogue preset (Ubuntu Touch, plain
+            // files under ubuntutouch/). A local file or custom link on the
+            // tile is an imported Linux disk: it unpacks at the device root
+            // and skips the preset's extra files.
+            let isUbuntuTouchPreset = brand == .linux && usesCatalogLink && preset.id == FirmwareCatalog.ubuntuTouchID
+            let isImportedLinux = brand == .linux && !isUbuntuTouchPreset
+            // A preset with a base VM downloads two files: the base archive
+            // (the free LineageOS VM, SHA-256 checked) and its own payload.
+            // The one-tap GSI presets use this to attach the GSI to the VM.
+            // Other presets have no base and keep one download.
+            let basePreset = preset.basePresetID.flatMap { FirmwareCatalog.item(withID: $0) }
+            var baseFirmwareURL: URL?
+            var firmwareURL: URL
+            var shouldVerifyChecksum = false
+            if let basePreset = basePreset {
+                guard let baseURL = URL(string: basePreset.downloadURL),
+                      let baseScheme = baseURL.scheme?.lowercased(),
+                      baseScheme == "https" || baseScheme == "http" else {
+                    throw DownloadError.invalidURL(basePreset.downloadURL)
+                }
+                let baseExtension = Self.fileExtension(for: basePreset, url: baseURL)
+                let baseDestination = directory.appendingPathComponent("base.\(baseExtension)")
+                setPhase(.downloading, progress: 0.04,
+                         status: "Downloading the base \(basePreset.title)",
+                         detail: basePreset.displayLabel)
+                _ = try downloadFirmware(url: baseURL,
+                                         destination: baseDestination,
+                                         expectedBytes: Int64(basePreset.sizeMB) * 1_048_576,
+                                         progressBase: 0.04,
+                                         progressSpan: 0.16,
+                                         token: token)
+                if let expected = basePreset.sha256?.lowercased(), !expected.isEmpty {
+                    let actual = try Self.sha256(of: baseDestination, isCancelled: { [weak self] in self?.isCancelled(token: token) ?? true })
+                    guard actual == expected else {
+                        throw ProvisionError.checksumMismatch(expected: expected, actual: actual)
+                    }
+                }
+                baseFirmwareURL = baseDestination
+                try checkCancelled(token: token)
+            }
+
+            let payloadProgressBase = basePreset == nil ? 0.04 : 0.20
+            let payloadProgressSpan = basePreset == nil ? 0.52 : 0.40
+            if let localFile = localFile {
+                setPhase(.downloading, progress: payloadProgressBase,
+                         status: "Copying the selected firmware file",
+                         detail: localFile.lastPathComponent)
+                firmwareURL = try copyLocalFirmware(localFile,
+                                                    into: directory,
+                                                    progressBase: payloadProgressBase,
+                                                    progressSpan: 0.08,
+                                                    token: token)
+                setPhase(.downloading, progress: payloadProgressBase + 0.08,
+                         status: "Firmware file ready",
+                         detail: firmwareURL.lastPathComponent)
+            } else {
+                guard let link = downloadLink, let url = URL(string: link),
+                      let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+                    throw DownloadError.invalidURL(downloadLink ?? "empty")
+                }
+                let extensionName = Self.fileExtension(for: preset, url: url)
+                let destination = directory.appendingPathComponent("firmware.\(extensionName)")
+                setPhase(.downloading, progress: payloadProgressBase,
+                         status: basePreset == nil ? "Contacting \(url.host ?? "the server")" : "Downloading the \(preset.title) image",
+                         detail: preset.displayLabel)
+                _ = try downloadFirmware(url: url,
+                                         destination: destination,
+                                         expectedBytes: Int64(preset.sizeMB) * 1_048_576,
+                                         progressBase: payloadProgressBase,
+                                         progressSpan: payloadProgressSpan,
+                                         token: token)
+                firmwareURL = destination
+                shouldVerifyChecksum = true
+            }
+            if shouldVerifyChecksum {
+                if let expected = preset.sha256?.lowercased(), !expected.isEmpty {
+                    let actual = try Self.sha256(of: firmwareURL, isCancelled: { [weak self] in self?.isCancelled(token: token) ?? true })
+                    guard actual == expected else {
+                        throw ProvisionError.checksumMismatch(expected: expected, actual: actual)
+                    }
+                } else if let expected = preset.md5?.lowercased(), !expected.isEmpty {
+                    // The Internet Archive item publishes an MD5, not a
+                    // SHA-256. The downloaded file must match it.
+                    let actual = try Self.md5(of: firmwareURL, isCancelled: { [weak self] in self?.isCancelled(token: token) ?? true })
+                    guard actual == expected else {
+                        throw ProvisionError.checksumMismatch(expected: expected, actual: actual)
+                    }
+                }
+            }
+            try checkCancelled(token: token)
+
+            // Step 3: extract. A base archive unpacks into vda.qcow2,
+            // vdb.qcow2 and efi_vars.fd. A raw payload (an .img GSI) is kept
+            // as the downloaded file and moved later, so a 6 GB image is not
+            // copied a second time on the phone.
+            var extracted: [URL] = []
+            let hasBase = baseFirmwareURL != nil
+            if let baseFirmwareURL = baseFirmwareURL {
+                setPhase(.extracting, progress: 0.60,
+                         status: "Extracting the base \(baseFirmwareURL.lastPathComponent)",
+                         detail: "Reading the archive with a streaming decoder")
+                let baseFiles = try ArchiveExtractor.extract(archive: baseFirmwareURL,
+                                                             to: directory,
+                                                             progress: { [weak self] fraction in
+                    let mapped = 0.60 + (fraction * 0.08)
+                    self?.updateProgress(mapped, detail: "Extracted base \(Int(fraction * 100))%")
+                }, isCancelled: { [weak self] in self?.isCancelled(token: token) ?? true })
+                extracted += baseFiles
+                // The base archive is not needed again. Delete it now so its
+                // space is free before the payload unpacks.
+                try? FileManager.default.removeItem(at: baseFirmwareURL)
+                try checkCancelled(token: token)
+            }
+            let payloadExtractStart = hasBase ? 0.68 : 0.58
+            let payloadExtractSpan = hasBase ? 0.10 : 0.16
+            // Presets with a sub-folder (Firefox OS, Fire OS and the
+            // BlackBerry 10 installer) keep everything under it. Ubuntu
+            // Touch, LuneOS and the other x86 presets unpack at the device
+            // root. An imported Linux disk on the Linux tile unpacks at the
+            // device root too, so the Linux installer finds it there.
+            let payloadDir = preset.plainFolder.isEmpty || isImportedLinux
+                ? directory
+                : directory.appendingPathComponent(preset.plainFolder)
+            setPhase(.extracting, progress: payloadExtractStart,
+                     status: "Extracting \(firmwareURL.lastPathComponent)",
+                     detail: "Reading the archive with a streaming decoder")
+            // A plain-file preset that declares a raw .bin payload keeps the
+            // downloaded file as-is even when it starts with ZIP magic bytes
+            // (the Fire OS update is a ZIP-wrapped block OTA and the
+            // BlackBerry 10 installer is a .bin, so neither is unpacked here).
+            // A .zip or .vmdk that the user supplies on the BlackBerry tile
+            // keeps its own extension and is unpacked or kept as a disk.
+            // Only the BlackBerry 10 installer is kept as its original .bin.
+            // The Fire OS .bin is a ZIP-wrapped block OTA and must unpack.
+            let keepsRawPayload = brand == .blackberry
+                && !preset.plainFolder.isEmpty
+                && preset.archiveType == .raw
+                && firmwareURL.pathExtension.lowercased() == "bin"
+            if keepsRawPayload || ArchiveExtractor.kind(for: firmwareURL) == .raw {
+                if preset.plainFolder.isEmpty || isImportedLinux {
+                    extracted += [firmwareURL]
+                } else {
+                    try AppPaths.ensureDirectory(payloadDir)
+                    let moved = payloadDir.appendingPathComponent(firmwareURL.lastPathComponent)
+                    if firmwareURL.standardizedFileURL != moved.standardizedFileURL {
+                        if FileManager.default.fileExists(atPath: moved.path) {
+                            try FileManager.default.removeItem(at: moved)
+                        }
+                        try FileManager.default.moveItem(at: firmwareURL, to: moved)
+                    }
+                    extracted += [moved]
+                }
+            } else {
+                let payloadFiles = try ArchiveExtractor.extract(archive: firmwareURL,
+                                                                to: payloadDir,
+                                                                progress: { [weak self] fraction in
+                    let mapped = payloadExtractStart + (fraction * payloadExtractSpan)
+                    self?.updateProgress(mapped, detail: "Extracted \(Int(fraction * 100))%")
+                }, isCancelled: { [weak self] in self?.isCancelled(token: token) ?? true })
+                extracted += payloadFiles
+                // Delete the archive as soon as it has unpacked, so the phone
+                // does not stay full.
+                try? FileManager.default.removeItem(at: firmwareURL)
+            }
+            try checkCancelled(token: token)
+
+            // Step 4: brand specific installation.
+            setPhase(.installing, progress: 0.78,
+                     status: "Preparing the \(brand.displayName) boot chain",
+                     detail: "Creating virtual disks and boot arguments")
+            var manifest = try FirmwareInstaller.install(instance: instance,
+                                                         catalogItem: isImportedLinux ? nil : preset,
+                                                         directory: directory,
+                                                         extracted: extracted,
+                                                         log: { _ in },
+                                                         progress: { [weak self] fraction, detail in
+                                                             self?.updateProgress(0.78 + fraction * 0.16, detail: detail)
+                                                         },
+                                                         isCancelled: { [weak self] in self?.isCancelled(token: token) ?? true })
+            if hasBase {
+                // Attach the payload as the third disk (vdc). The LineageOS
+                // boot menu offers it there. Use the biggest .img from the
+                // payload, never the base disks.
+                let baseNames: Set<String> = ["vda.qcow2", "vdb.qcow2", "efi_vars.fd"]
+                let payloadFiles = extracted.filter {
+                    !baseNames.contains($0.lastPathComponent.lowercased())
+                }
+                var gsi = payloadFiles
+                    .filter { $0.pathExtension.lowercased() == "img" && !$0.hasDirectoryPath }
+                    .sorted { ArchiveExtractor.fileSize($0) > ArchiveExtractor.fileSize($1) }
+                    .first
+                if gsi == nil,
+                   firmwareURL.pathExtension.lowercased() == "img",
+                   FileManager.default.fileExists(atPath: firmwareURL.path) {
+                    gsi = firmwareURL
+                }
+                guard var gsiURL = gsi else {
+                    throw GSIImportError.noImageFound
+                }
+                let finalGSI = directory.appendingPathComponent(GSIImporter.fileName)
+                if gsiURL.standardizedFileURL != finalGSI.standardizedFileURL {
+                    if FileManager.default.fileExists(atPath: finalGSI.path) {
+                        try FileManager.default.removeItem(at: finalGSI)
+                    }
+                    // Move, not copy: the image is several gigabytes.
+                    try FileManager.default.moveItem(at: gsiURL, to: finalGSI)
+                }
+                gsiURL = finalGSI
+                if AndroidSparseImage.isSparse(gsiURL) {
+                    let raw = directory.appendingPathComponent("gsi-raw.img")
+                    try? FileManager.default.removeItem(at: raw)
+                    try AndroidSparseImage.convert(gsiURL,
+                                                   to: raw,
+                                                   progress: { [weak self] fraction in
+                                                       self?.updateProgress(0.80 + fraction * 0.05, detail: "Converting the sparse GSI \(Int(fraction * 100))%")
+                                                   },
+                                                   isCancelled: { [weak self] in self?.isCancelled(token: token) ?? true })
+                    try? FileManager.default.removeItem(at: gsiURL)
+                    try FileManager.default.moveItem(at: raw, to: gsiURL)
+                }
+                let gsiBytes = ArchiveExtractor.fileSize(gsiURL)
+                guard gsiBytes > 200 * 1_048_576 else {
+                    throw GSIImportError.imageTooSmall(gsiBytes)
+                }
+                manifest.gsiDisk = GSIImporter.fileName
+                let systemName = preset.guestSystem ?? "Android GSI"
+                let gsiNotes = [
+                    "The guest system is \(systemName), an unofficial community GSI port. ePhone links to it and does not host it. The vendor's firmware terms apply and no open licence is granted.",
+                    "The base is the free LineageOS 24 VM, which supplies the kernel, the two disks and the boot menu. The \(systemName) image is attached as the third disk (vdc).",
+                    "Tap Boot. In the LineageOS boot menu, open Settings and set SELinux to Permissive. Then open Advanced options and choose Boot GSI from /dev/block/vdc. With a GSI attached, the VM uses up to 8 cores, never more than the iPhone has. Its RAM comes from the phone's Guest RAM setting (up to 4 GB), capped by the memory headroom iOS reports for the app. Change it in Settings (RAM tuning).",
+                    "The first boot takes extra time under the interpreter; StikDebug JIT speeds it up."
+                ]
+                manifest.notes.insert(contentsOf: gsiNotes, at: 0)
+            }
+            try manifest.save(to: directory)
+
+            instance.diskImagePath = AppPaths.relativePath(for: directory.appendingPathComponent(manifest.primaryDisk))
+            if let snapshotDisk = manifest.snapshotDisk {
+                instance.snapshotPath = AppPaths.relativePath(for: directory.appendingPathComponent(snapshotDisk))
+            } else if let userData = manifest.userDataDisk {
+                instance.snapshotPath = AppPaths.relativePath(for: directory.appendingPathComponent(userData))
+            }
+            try checkCancelled(token: token)
+
+            // Step 5: finalize.
+            setPhase(.finalizing, progress: 0.95,
+                     status: "Saving the device",
+                     detail: "Writing instance.json")
+            try checkCancelled(token: token)
+            instance.isProvisioned = true
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(instance)
+            try data.write(to: directory.appendingPathComponent("instance.json"), options: .atomic)
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(".inprogress"))
+            try checkCancelled(token: token)
+
+            // Setup succeeded. No download stays on the phone: any archive
+            // the unpack did not delete is removed here, and only the
+            // unpacked disks remain.
+            try? FileManager.default.removeItem(at: firmwareURL)
+
+            publishCurrent(ignoreCancelled: true) {
+                // Re-check on the main thread, right before the state change,
+                // so a Cancel that lands after the last work-queue check still
+                // removes the finished files and never marks the phone done.
+                if self.isCancelled(token: token) {
+                    self.removeDirectory(directory)
+                    self.publishCancelledState()
+                    return
+                }
+                self.phase = .completed
+                self.progress = 1.0
+                self.statusText = "\(instance.name) setup finished"
+                self.detailText = "Boot needs a compatible QEMU core and a bootable image."
+                self.speedText = ""
+                self.createdInstance = instance
+                self.clearDownloader()
+            }
+        } catch {
+            if isCurrent(token: token) {
+                cancelDownloader()
+            }
+            // A failed, cancelled or superseded setup leaves nothing behind:
+            // no device folder and no partial download.
+            removeDirectory(directory)
+
+            stateLock.lock()
+            let cancelledByUser = cancelled && token == runID
+            stateLock.unlock()
+            if cancelledByUser {
+                publishCancelledState()
+                return
+            }
+
+            let message = error.localizedDescription
+            publishCurrent {
+                self.phase = .failed
+                self.progress = 0
+                self.statusText = "Setup stopped"
+                self.detailText = message
+                self.speedText = ""
+                self.errorMessage = message
+            }
+        }
+    }
+
+    /// Removes a failed device folder and retries briefly so a file that was
+    /// just closed cannot leave the folder behind.
+    private func removeDirectory(_ url: URL) {
+        let fm = FileManager.default
+        for attempt in 0..<3 {
+            if !fm.fileExists(atPath: url.path) {
+                return
+            }
+            do {
+                try fm.removeItem(at: url)
+                return
+            } catch {
+                if attempt < 2 {
+                    usleep(150_000)
+                }
+            }
+        }
+    }
+
+    // MARK: - Download
+
+    private func downloadFirmware(url: URL,
+                                  destination: URL,
+                                  expectedBytes: Int64,
+                                  progressBase: Double = 0.04,
+                                  progressSpan: Double = 0.52,
+                                  token: Int) throws -> URL {
+        try AppPaths.ensureDirectory(destination.deletingLastPathComponent())
+
+        let downloader = FirmwareDownloader()
+        setDownloader(downloader)
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: Result<URL, Error>?
+
+        downloader.download(from: url, to: destination, progress: { [weak self] received, expected, bytesPerSecond in
+            let total = expected > 0 ? expected : expectedBytes
+            let fraction = total > 0 ? min(1.0, Double(received) / Double(total)) : 0
+            let mapped = progressBase + (fraction * progressSpan)
+            let speed = bytesPerSecond > 0
+                ? String(format: "%.2f MB/s", bytesPerSecond / 1_048_576)
+                : "Receiving..."
+            let sizeText = "\(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) of \(total > 0 ? ByteCountFormatter.string(fromByteCount: total, countStyle: .file) : "unknown size")"
+            let status = "Downloading \(url.lastPathComponent)"
+            DispatchQueue.main.async {
+                guard let self = self, self.isCurrent(token: token) else { return }
+                self.updateProgressLocked(mapped, status: status, detail: sizeText, speed: speed)
+            }
+        }, completion: { downloadResult in
+            result = downloadResult
+            semaphore.signal()
+        })
+
+        while semaphore.wait(timeout: .now() + 0.5) == .timedOut {
+            if isCancelled(token: token) {
+                downloader.cancel()
+                semaphore.wait()
+                break
+            }
+        }
+
+        clearDownloader(downloader)
+
+        guard let finalResult = result else {
+            throw DownloadError.cancelled
+        }
+        switch finalResult {
+        case .success(let file):
+            return file
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    private func copyLocalFirmware(_ source: URL,
+                                   into directory: URL,
+                                   progressBase: Double,
+                                   progressSpan: Double,
+                                   token: Int) throws -> URL {
+        let didAccess = source.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                source.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let extensionName = Self.archiveSuffix(for: source)
+            ?? (source.pathExtension.isEmpty ? "img" : source.pathExtension.lowercased())
+        let destination = directory.appendingPathComponent("firmware.\(extensionName)")
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        // The document picker hands back a temporary copy in the app's tmp
+        // folder. Remove only that copy when the import ends, so a file the
+        // user keeps in Files (Documents is shared with Files) is never lost.
+        // Compare resolved paths: the picker often returns /private/var/...
+        // while NSTemporaryDirectory() starts with /var/... .
+        let temporaryPrefix = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path
+        let prefix = temporaryPrefix.hasSuffix("/") ? temporaryPrefix : temporaryPrefix + "/"
+        let temporarySource = source.resolvingSymlinksInPath().path.hasPrefix(prefix)
+        defer {
+            if temporarySource {
+                try? FileManager.default.removeItem(at: source)
+            }
+        }
+        let size = ArchiveExtractor.fileSize(source)
+        guard size > 0 else {
+            throw InstallerError.noPayloadFound("The selected file is empty or cannot be read.")
+        }
+        let margin: Int64 = 256 * 1_048_576
+        let free = AppPaths.freeSpaceBytes()
+        // Compressed archives unpack while the copy stays on disk, so keep
+        // room for the unpacked data too. Harder limits apply per format.
+        let required = ArchiveExtractor.kind(for: source) == .raw ? size + margin : size * 3 + margin
+        if free > 0, free < required {
+            throw ArchiveError.noSpaceNeeded(requiredBytes: required, freeBytes: free)
+        }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil, attributes: nil) else {
+            throw InstallerError.diskCreationFailed("The firmware file could not be created.")
+        }
+        let input: FileHandle
+        let output: FileHandle
+        do {
+            input = try FileHandle(forReadingFrom: source)
+            output = try FileHandle(forWritingTo: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw ArchiveError.unreadableArchive(error.localizedDescription)
+        }
+        var finished = false
+        defer {
+            try? input.close()
+            try? output.close()
+            if !finished {
+                try? FileManager.default.removeItem(at: destination)
+            }
+        }
+        var copied: Int64 = 0
+        do {
+            while true {
+                try checkCancelled(token: token)
+                let chunk = try input.read(upToCount: 1_048_576) ?? Data()
+                if chunk.isEmpty { break }
+                try output.write(contentsOf: chunk)
+                copied += Int64(chunk.count)
+                let fraction = min(1.0, Double(copied) / Double(max(size, 1)))
+                let detail = "Copied \(ByteCountFormatter.string(fromByteCount: copied, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
+                updateProgress(progressBase + fraction * progressSpan, detail: detail)
+            }
+        } catch {
+            throw mapCopyError(error)
+        }
+        finished = true
+        return destination
+    }
+
+    /// Turns file-copy errors into the same clear archive errors the
+    /// unpacker uses, so a full disk shows the free-space message.
+    private func mapCopyError(_ error: Error) -> Error {
+        if error is ArchiveError || error is DownloadError || error is InstallerError {
+            return error
+        }
+        let nsError = error as NSError
+        let outOfSpace = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError)
+            || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOSPC))
+        if outOfSpace {
+            return ArchiveError.noSpace("Not enough free space to copy the firmware file. Free some space and try again.")
+        }
+        return ArchiveError.unreadableArchive(error.localizedDescription)
+    }
+
+    private static func sha256(of url: URL, isCancelled: (() -> Bool)? = nil) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let data = try handle.read(upToCount: 4 * 1024 * 1024), !data.isEmpty {
+            if isCancelled?() == true { throw DownloadError.cancelled }
+            hasher.update(data: data)
+        }
+        if isCancelled?() == true { throw DownloadError.cancelled }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func md5(of url: URL, isCancelled: (() -> Bool)? = nil) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = Insecure.MD5()
+        while let data = try handle.read(upToCount: 4 * 1024 * 1024), !data.isEmpty {
+            if isCancelled?() == true { throw DownloadError.cancelled }
+            hasher.update(data: data)
+        }
+        if isCancelled?() == true { throw DownloadError.cancelled }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The suffix to keep for a downloaded or imported file. Compound
+    /// suffixes matter: the extractor treats ".tar.xz" as a tar archive and
+    /// ".img.xz" as one compressed disk, so both parts must stay in the name.
+    private static func archiveSuffix(for url: URL) -> String? {
+        let name = url.lastPathComponent.lowercased()
+        for suffix in ["tar.gz", "tar.xz", "img.gz", "img.xz"] where name.hasSuffix("." + suffix) {
+            return suffix
+        }
+        let extensionName = url.pathExtension.lowercased()
+        let known = ["zip", "ipsw", "xz", "img", "bin", "qcow2", "iso", "vhd", "vhdx", "vmdk", "gz"]
+        return known.contains(extensionName) ? extensionName : nil
+    }
+
+    private static func fileExtension(for preset: FirmwareCatalogItem, url: URL) -> String {
+        if let suffix = archiveSuffix(for: url) {
+            return suffix
+        }
+        switch preset.archiveType {
+        case .zip:
+            return "zip"
+        case .xz:
+            return "xz"
+        case .tarGz:
+            return "tar.gz"
+        case .tarXz:
+            return "tar.xz"
+        case .gz:
+            return "gz"
+        case .raw:
+            return preset.brand.firmwareFormat.rawValue
+        }
+    }
+
+    // MARK: - State helpers
+
+    private func publish(_ block: @escaping () -> Void) {
+        DispatchQueue.main.async(execute: block)
+    }
+
+    /// Publishes a pipeline update only while its run is still the current
+    /// one. The token is checked again on the main thread, so a reset or a
+    /// new run cannot be overwritten by late work from an older pipeline.
+    private func publishCurrent(ignoreCancelled: Bool = false, _ block: @escaping () -> Void) {
+        stateLock.lock()
+        let token = publishingToken
+        stateLock.unlock()
+        // No run owns the sheet (after reset or before a run starts): drop
+        // the update. The work queue is serial, so an older pipeline's catch
+        // block always runs before the next pipeline can claim the token.
+        guard let activeToken = token else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let stillCurrent = (activeToken == self.runID) && (ignoreCancelled || !self.cancelled)
+            self.stateLock.unlock()
+            guard stillCurrent else { return }
+            block()
+        }
+    }
+
+    private func setPhase(_ phase: Phase,
+                          progress: Double,
+                          status: String,
+                          detail: String,
+                          speed: String = "") {
+        publishCurrent {
+            self.phase = phase
+            self.progress = progress
+            self.statusText = status
+            self.detailText = detail
+            self.speedText = speed
+        }
+    }
+
+    private func updateProgress(_ progress: Double, detail: String) {
+        publishCurrent {
+            self.progress = min(1.0, max(0.0, progress))
+            self.detailText = detail
+        }
+    }
+
+    private func updateProgressLocked(_ progress: Double,
+                                      status: String,
+                                      detail: String,
+                                      speed: String) {
+        self.progress = min(1.0, max(0.0, progress))
+        self.statusText = status
+        self.detailText = detail
+        self.speedText = speed
+    }
+
+    private func setCancelled(_ value: Bool) {
+        stateLock.lock()
+        cancelled = value
+        stateLock.unlock()
+    }
+
+    private func isCancelled(token: Int) -> Bool {
+        stateLock.lock()
+        let value = cancelled || token != runID
+        stateLock.unlock()
+        return value
+    }
+
+    private func isCurrent(token: Int) -> Bool {
+        stateLock.lock()
+        let current = (token == runID) && !cancelled
+        stateLock.unlock()
+        return current
+    }
+
+    private func checkCancelled(token: Int) throws {
+        if isCancelled(token: token) {
+            throw DownloadError.cancelled
+        }
+    }
+}
+
+// MARK: - Old download cache
+
+/// The app deletes each downloaded archive as soon as it unpacks, so no
+/// archive cache is kept. Older builds kept one verified archive in
+/// Documents/FirmwareCache; this removes that folder so the space comes back.
+enum ArchiveCacheCleanup {
+    /// Folder that older builds used for the saved archive.
+    static var legacyDirectory: URL {
+        AppPaths.documents.appendingPathComponent("FirmwareCache", isDirectory: true)
+    }
+
+    /// Deletes the old cache folder when it exists.
+    static func removeLegacyFolder() {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: legacyDirectory.path) else { return }
+        try? fileManager.removeItem(at: legacyDirectory)
+    }
+}

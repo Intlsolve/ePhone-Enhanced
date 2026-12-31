@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://ephone-ios.github.io/ePhone/sitemap.xml
