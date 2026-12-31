@@ -36,7 +36,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/test_tar_gz.py
-          python3 scripts/test_zip_crc.py
 
   simulator-build:
     name: Compile app for iOS Simulator
@@ -59,6 +58,8 @@ jobs:
           set -euo pipefail
           xcodegen generate
           xcodebuild -resolvePackageDependencies -project ePhone.xcodeproj -scheme ePhone
+      - name: Run ZIP CRC test with Apple Foundation
+        run: python3 scripts/test_zip_crc.py
       - name: Build iOS Simulator app
         run: |
           set -o pipefail
