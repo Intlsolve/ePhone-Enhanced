@@ -59,6 +59,8 @@ jobs:
           set -euo pipefail
           CURRENT_SHA="$(git rev-parse HEAD)"
           test "$CURRENT_SHA" = "$EXPECTED_DESTINATION_SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "$GITHUB_WORKSPACE/upstream"
           git fetch upstream main
           git merge --allow-unrelated-histories --no-commit upstream/main
