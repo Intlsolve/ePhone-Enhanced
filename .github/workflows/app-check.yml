@@ -1,0 +1,67 @@
+name: Diagnostics branch app validation
+
+on:
+  push:
+    branches:
+      - "diagnostics/**"
+    paths:
+      - "ePhone/**"
+      - "Engine/**"
+      - "scripts/**"
+      - "project.yml"
+      - ".github/workflows/app-check.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-check-diagnostics
+  cancel-in-progress: true
+
+jobs:
+  native-tests:
+    name: Native engine and archive tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run engine tests with sanitizers
+        env:
+          CC: clang
+          SANITIZE: "1"
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: bash scripts/test-engine.sh
+      - name: Run archive tests
+        run: |
+          set -euo pipefail
+          python3 scripts/test_tar_gz.py
+
+  simulator-build:
+    name: Compile app for iOS Simulator
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: xcodebuild -version
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          XCODEGEN_VERSION=2.49.1
+          curl -fL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Generate project and resolve packages
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          xcodebuild -resolvePackageDependencies -project ePhone.xcodeproj -scheme ePhone
+      - name: Run ZIP CRC test with Apple Foundation
+        run: python3 scripts/test_zip_crc.py
+      - name: Build iOS Simulator app
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild build -project ePhone.xcodeproj -scheme ePhone -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/Simulator CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/simulator-build.log
