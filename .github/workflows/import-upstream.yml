@@ -1,0 +1,55 @@
+name: Import upstream ePhone source
+
+on:
+  push:
+    paths:
+      - ".github/workflows/import-upstream.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: import-upstream-ephone
+  cancel-in-progress: false
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out destination repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify destination and expected initial state
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          test "$REPOSITORY" = "Intlsolve/ePhone-Enhanced"
+          test "$REF_NAME" = "main"
+          echo "Destination verified: $REPOSITORY"
+
+      - name: Clone complete upstream history
+        run: |
+          git clone --branch main --single-branch https://github.com/ePhone-ios/ePhone.git upstream
+          echo "Upstream HEAD:"
+          git -C upstream log -1 --format='%H %s'
+          echo "Tracked files:"
+          git -C upstream ls-files | wc -l
+
+      - name: Import upstream main and its full history
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EXPECTED_DESTINATION_SHA: ${{ github.sha }}
+        run: |
+          git -C upstream remote add destination "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git -C upstream push --force-with-lease="refs/heads/main:${EXPECTED_DESTINATION_SHA}" destination refs/heads/main:refs/heads/main
+
+      - name: Verify imported branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git ls-remote https://x-access-token:${GITHUB_TOKEN}@github.com/Intlsolve/ePhone-Enhanced.git refs/heads/main
