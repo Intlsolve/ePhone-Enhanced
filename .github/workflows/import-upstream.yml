@@ -27,29 +27,53 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           test "$REPOSITORY" = "Intlsolve/ePhone-Enhanced"
           test "$REF_NAME" = "main"
           echo "Destination verified: $REPOSITORY"
 
-      - name: Clone complete upstream history
+      - name: Clone upstream history
         run: |
+          set -euo pipefail
           git clone --branch main --single-branch https://github.com/ePhone-ios/ePhone.git upstream
           echo "Upstream HEAD:"
           git -C upstream log -1 --format='%H %s'
           echo "Tracked files:"
           git -C upstream ls-files | wc -l
 
-      - name: Import upstream main and its full history
+      - name: Remove upstream workflow history for token-safe import
+        run: |
+          set -euo pipefail
+          # The Actions GITHUB_TOKEN cannot add or rewrite workflow files.
+          # Remove upstream CI definitions from its history; we will restore
+          # the current workflow files through the separately authorized
+          # GitHub connection after the source import.
+          git -C upstream filter-branch --force             --index-filter 'git rm -r --cached --ignore-unmatch .github/workflows'             --prune-empty -- main
+          echo "Filtered upstream HEAD:"
+          git -C upstream log -1 --format='%H %s'
+
+      - name: Merge upstream source and history into destination
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
           EXPECTED_DESTINATION_SHA: ${{ github.sha }}
         run: |
-          git -C upstream remote add destination "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git -C upstream push --force-with-lease="refs/heads/main:${EXPECTED_DESTINATION_SHA}" destination refs/heads/main:refs/heads/main
+          set -euo pipefail
+          CURRENT_SHA="$(git rev-parse HEAD)"
+          test "$CURRENT_SHA" = "$EXPECTED_DESTINATION_SHA"
+          git remote add upstream "$GITHUB_WORKSPACE/upstream"
+          git fetch upstream main
+          git merge --allow-unrelated-histories --no-commit upstream/main
+          git commit -m "Import ePhone upstream source and history"
+          git push origin HEAD:refs/heads/main
 
-      - name: Verify imported branch
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify imported source
         run: |
-          git ls-remote https://x-access-token:${GITHUB_TOKEN}@github.com/Intlsolve/ePhone-Enhanced.git refs/heads/main
+          set -euo pipefail
+          test -f README.md
+          test -f LICENSE
+          test -f Core/ephone-adapter.c
+          test -f ePhone/Services/QEMUBridge.m
+          test -f project.yml
+          echo "Imported source files:"
+          git ls-files | wc -l
+          echo "Imported commit:"
+          git log -1 --format='%H %s'
