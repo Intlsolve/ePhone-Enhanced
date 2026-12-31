@@ -1,0 +1,50 @@
+# ePhone-Enhanced fork status
+
+Last updated: 2026-12-31
+
+## Upstream source
+
+- Upstream repository: https://github.com/ePhone-ios/ePhone
+- Imported upstream `main` commit: `13e447b4e48271100792db2fd0159d00999c2cce`
+- Upstream commit date: 2026-12-30
+- Upstream app version in `project.yml`: 2.2.10 (build 77)
+- Import commit in this repository: `23abb828f9e2fbda3bd88cf3b5f960e86ba0d788`
+- The import commit has two parents: the initial destination commit and the rewritten upstream history. Upstream source history was retained, while the original `.github/workflows/` history was filtered to work around GitHub Actions' restricted token permissions.
+- The original `LICENSE`, source notices and component license files were imported unchanged.
+
+## Build workflows
+
+Restored from the upstream commit above:
+
+- `.github/workflows/build-core.yml`
+- `.github/workflows/build-ipa.yml`
+
+The upstream `build-quantumos.yml`, `pages.yml` and `screenshots.yml` workflows have not yet been restored. The one-time import workflow was removed from `main` after the import completed.
+
+## Preserved baseline
+
+- Branch: `baseline/upstream-import-2026-12-31`
+- Baseline commit: `6a040feaed1f73c1959721b1767b5601810c9200`
+
+Do not rewrite this branch. Use it to compare future changes against the imported source.
+
+## Current QEMU diagnostic work
+
+Working branch: `diagnostics/qemu-exit-investigation`
+
+Change under test:
+
+- `ePhone/Services/QEMUBridge.m` now captures the tail of QEMU process stderr while QEMU runs.
+- When QEMU exits non-zero, the bridge includes captured stderr in `ephone_qemu_last_error()`, which the existing boot log already displays.
+- The capture is capped at 1,700 bytes and drained on a reader thread so verbose QEMU output cannot fill the pipe and block startup.
+- This is a diagnostic improvement, not yet a proven fix for the QEMU exit. The actual QEMU error must be observed before changing machine arguments, firmware handling or JIT behavior.
+
+The diagnostics branch includes `.github/workflows/app-check.yml`, which runs native engine/archive tests and builds the app for the iOS Simulator.
+
+## CI status at last update
+
+- Baseline IPA workflow: run [52904565302](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565302). Native engine tests, tar.gz tests and ZIP CRC tests passed; IPA packaging was waiting for the QEMU core artifact.
+- Baseline QEMU core workflow: run [52904565314](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565314). Core compilation was still running.
+- Diagnostics branch app validation: run [52905081321](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52905081321). XcodeGen and project generation had passed; Swift package resolution was still running.
+
+No modified IPA has been declared ready for installation. Simulator/build validation and on-device emulator validation are separate gates.
