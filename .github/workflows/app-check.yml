@@ -1,0 +1,42 @@
+name: Diagnostics branch app validation
+
+on:
+  push:
+    branches:
+      - "diagnostics/**"
+    paths:
+      - "ePhone/**"
+      - "Engine/**"
+      - "scripts/**"
+      - "project.yml"
+      - ".github/workflows/app-check.yml"
+
+jobs:
+  validate:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project and resolve packages
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          xcodebuild -resolvePackageDependencies -project ePhone.xcodeproj -scheme ePhone
+      - name: Run native tests
+        env:
+          CC: clang
+          SANITIZE: "1"
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          bash scripts/test-engine.sh
+          python3 scripts/test_tar_gz.py
+          python3 scripts/test_zip_crc.py
+      - name: Build iOS Simulator app
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild build -project ePhone.xcodeproj -scheme ePhone -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/Simulator CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/simulator-build.log
