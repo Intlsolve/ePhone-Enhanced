@@ -31,6 +31,7 @@ Do not rewrite this branch. Use it to compare future changes against the importe
 ## Current QEMU diagnostic work
 
 Working branch: `diagnostics/qemu-exit-investigation`
+Draft PR: https://github.com/Intlsolve/ePhone-Enhanced/pull/1
 
 Change under test:
 
@@ -45,6 +46,6 @@ The diagnostics branch includes `.github/workflows/app-check.yml`, which runs na
 
 - Baseline IPA workflow: run [52904565302](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565302). Native engine tests, tar.gz tests and ZIP CRC tests passed; IPA packaging was waiting for the QEMU core artifact.
 - Baseline QEMU core workflow: run [52904565314](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565314). Core compilation was still running.
-- Diagnostics branch app validation: run [52905081321](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52905081321). XcodeGen and project generation had passed; Swift package resolution was still running.
+- Diagnostics branch app validation: run [52905807553](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52905807553) passed. ASan/UBSan engine tests, tar.gz tests, ZIP CRC test on macOS, XcodeGen generation, Swift package resolution and iOS Simulator app build all succeeded.
 
-No modified IPA has been declared ready for installation. Simulator/build validation and on-device emulator validation are separate gates.
+No modified IPA has been declared ready for installation. Simulator/build validation and on-device emulator validation are separate gates. The QEMU stderr change has passed simulator compilation but has not yet been tested on a physical iPhone.
