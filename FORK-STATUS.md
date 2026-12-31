@@ -1,6 +1,6 @@
 # ePhone-Enhanced fork status
 
-Last updated: 2026-12-31
+Last updated: 2026-12-31 (QEMU diagnostic patch merged)
 
 ## Upstream source
 
@@ -30,8 +30,9 @@ Do not rewrite this branch. Use it to compare future changes against the importe
 
 ## Current QEMU diagnostic work
 
-Working branch: `diagnostics/qemu-exit-investigation`
-Draft PR: https://github.com/Intlsolve/ePhone-Enhanced/pull/1
+Merged PR: https://github.com/Intlsolve/ePhone-Enhanced/pull/1
+Merge commit: `eb0605e00da2c4f74ddab958617894766a6dcd6f`
+Diagnostic source commit: `62db7c41f1d5f1e9dfcea09dfa88ff90c139022b`
 
 Change under test:
 
@@ -42,10 +43,11 @@ Change under test:
 
 The diagnostics branch includes `.github/workflows/app-check.yml`, which runs native engine/archive tests and builds the app for the iOS Simulator.
 
-## CI status at last update
+## CI status
 
-- Baseline IPA workflow: run [52904565302](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565302). Native engine tests, tar.gz tests and ZIP CRC tests passed; IPA packaging was waiting for the QEMU core artifact.
-- Baseline QEMU core workflow: run [52904565314](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565314). Core compilation was still running.
+- Baseline QEMU core workflow: run [52904565314](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565314) passed; QEMU core compiled and artifact uploaded.
+- Baseline IPA workflow: run [52904565302](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52904565302) passed; core embedding, ad-hoc signing, IPA packaging and payload verification all succeeded.
 - Diagnostics branch app validation: run [52905807553](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52905807553) passed. ASan/UBSan engine tests, tar.gz tests, ZIP CRC test on macOS, XcodeGen generation, Swift package resolution and iOS Simulator app build all succeeded.
+- Post-merge diagnostic IPA build: run [52910270586](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52910270586) is running on `main` at merge commit `eb0605e00da2c4f74ddab958617894766a6dcd6f`.
 
-No modified IPA has been declared ready for installation. Simulator/build validation and on-device emulator validation are separate gates. The QEMU stderr change has passed simulator compilation but has not yet been tested on a physical iPhone.
+No modified IPA has been declared ready for installation. Simulator/build validation and on-device emulator validation are separate gates. The diagnostic source has passed simulator compilation; the merged diagnostic IPA must finish packaging verification and then be tested on a physical iPhone. The underlying QEMU startup fault remains undiagnosed until its captured stderr is examined.
