@@ -11,14 +11,29 @@ on:
       - "project.yml"
       - ".github/workflows/app-check.yml"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: app-check-diagnostics
+  cancel-in-progress: true
+
 jobs:
   validate:
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: xcodebuild -version
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -euo pipefail
+          XCODEGEN_VERSION=2.49.1
+          curl -fL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Generate project and resolve packages
         run: |
           set -euo pipefail
