@@ -11,9 +11,11 @@
 #import "QEMUBridge.h"
 
 #import <dlfcn.h>
+#import <errno.h>
 #import <os/proc.h>
 #import <pthread.h>
 #import <stdatomic.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/mman.h>
@@ -839,24 +841,116 @@ void ephone_qemu_unload_core(void) {
 
 #pragma mark - Execution
 
+enum { EPhoneQemuStderrCapacity = 1700 };
+typedef struct {
+    int fd;
+    size_t length;
+    int truncated;
+    char bytes[EPhoneQemuStderrCapacity];
+} EPhoneQemuStderrCapture;
+
+static void *ephoneReadQemuStderr(void *context) {
+    EPhoneQemuStderrCapture *capture = (EPhoneQemuStderrCapture *)context;
+    char chunk[1024];
+    for (;;) {
+        ssize_t count = read(capture->fd, chunk, sizeof(chunk));
+        if (count > 0) {
+            size_t incoming = (size_t)count;
+            size_t capacity = sizeof(capture->bytes);
+            if (incoming >= capacity) {
+                memcpy(capture->bytes, chunk + incoming - capacity, capacity);
+                capture->length = capacity;
+                capture->truncated = 1;
+                continue;
+            }
+            if (capture->length + incoming > capacity) {
+                size_t overflow = capture->length + incoming - capacity;
+                memmove(capture->bytes, capture->bytes + overflow, capture->length - overflow);
+                capture->length -= overflow;
+                capture->truncated = 1;
+            }
+            memcpy(capture->bytes + capture->length, chunk, incoming);
+            capture->length += incoming;
+            continue;
+        }
+        if (count < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(capture->fd);
+    capture->fd = -1;
+    return NULL;
+}
+
 static void *ephoneQemuThread(void *context) {
     (void)context;
-
     EPhoneQemuMainFn mainSymbol = NULL;
     pthread_mutex_lock(&gLock);
     mainSymbol = gQemuMain;
     pthread_mutex_unlock(&gLock);
+
+    EPhoneQemuStderrCapture capture;
+    memset(&capture, 0, sizeof(capture));
+    capture.fd = -1;
+    pthread_t reader;
+    int savedStderr = -1;
+    int pipeFDs[2] = {-1, -1};
+    int capturing = 0;
+
+    if (pipe(pipeFDs) == 0) {
+        savedStderr = dup(STDERR_FILENO);
+        if (savedStderr >= 0 && dup2(pipeFDs[1], STDERR_FILENO) >= 0) {
+            close(pipeFDs[1]);
+            capture.fd = pipeFDs[0];
+            if (pthread_create(&reader, NULL, ephoneReadQemuStderr, &capture) == 0) {
+                capturing = 1;
+            } else {
+                (void)dup2(savedStderr, STDERR_FILENO);
+                close(savedStderr);
+                savedStderr = -1;
+                close(capture.fd);
+                capture.fd = -1;
+            }
+        } else {
+            if (savedStderr >= 0) close(savedStderr);
+            close(pipeFDs[0]);
+            close(pipeFDs[1]);
+            savedStderr = -1;
+        }
+    }
 
     int exitCode = -1;
     if (mainSymbol != NULL) {
         exitCode = mainSymbol(gArgCount, (const char **)gArguments);
     }
 
-    char message[256];
-    snprintf(message, sizeof(message), "QEMU exited with code %d.", exitCode);
-    /* Publish the message before the exit code and the running flag, so a
-       watcher that sees gRunning == 0 always reads this run's result. */
-    ephoneSetError([NSString stringWithUTF8String:message]);
+    if (capturing) {
+        fflush(stderr);
+        (void)dup2(savedStderr, STDERR_FILENO);
+        close(savedStderr);
+        pthread_join(reader, NULL);
+    }
+
+    NSString *message = [NSString stringWithFormat:@"QEMU exited with code %d.", exitCode];
+    if (exitCode != 0 && capture.length > 0) {
+        NSString *diagnostic = [[NSString alloc] initWithBytes:capture.bytes
+                                                       length:capture.length
+                                                     encoding:NSUTF8StringEncoding];
+        if (diagnostic == nil) {
+            diagnostic = [[NSString alloc] initWithBytes:capture.bytes
+                                                  length:capture.length
+                                                encoding:NSISOLatin1StringEncoding];
+        }
+        diagnostic = [diagnostic stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (diagnostic.length > 0) {
+            NSString *omitted = capture.truncated ? @"[Earlier QEMU output omitted]\n" : @"";
+            message = [NSString stringWithFormat:
+                       @"QEMU exited with code %d.\n\nQEMU diagnostic:\n%@%@",
+                       exitCode, omitted, diagnostic];
+        }
+    }
+
+    ephoneSetError(message);
     atomic_store(&gLastExitCode, exitCode);
     atomic_store(&gRunning, 0);
     return NULL;
