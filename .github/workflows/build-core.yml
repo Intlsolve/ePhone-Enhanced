@@ -1,0 +1,145 @@
+name: Build QEMU core
+
+# Builds a real arm64 iOS QEMU shared library with UTM's QEMU 10.0.12 fork and
+# Husk's iOS cross-compile recipe. Core/ephone-adapter.c supplies qemu_main()
+# and the ephone_qemu_* hooks that ePhone loads. Core/ephone-exit.h redirects
+# QEMU exit() calls to the bridge so a fatal QEMU error cannot kill the app.
+#
+# The result is an interpreter core and a JIT core for ARM64 and x86:
+# libqemu-system-{aarch64,x86_64}.dylib (interpreter, default fallback) and
+# libqemu-system-{aarch64,x86_64}-jit.dylib (TCG JIT with the StikDebug
+# split-W^X allocator), plus the x86 pcbios folder and the UEFI firmware used
+# by imported Linux disks. The IPA workflow downloads this artifact and embeds
+# all of it.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - "freebuff/**"
+    paths:
+      - ".github/workflows/build-core.yml"
+      - "Core/**"
+
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Build iOS QEMU core
+    runs-on: macos-15-intel
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout ePhone
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          # The runner image already has ninja, pkg-config, autoconf, libtool,
+          # glib, gettext and flex. Homebrew is not used here: its installs
+          # stalled on the runner. meson comes from PyPI in a venv and bison
+          # 3.8.2 is built from the GNU tarball when the system bison is old.
+          python3 -m venv "$HOME/tools-venv"
+          "$HOME/tools-venv/bin/python" -m pip install --quiet "meson==1.12.0"
+          echo "$HOME/tools-venv/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/tools-venv/bin:$HOME/.local/bin:$PATH"
+          if ! bison --version 2>/dev/null | grep -Eq '3\.'; then
+            mkdir -p "$HOME/.local" "$HOME/bison-src"
+            curl -fL --retry 3 --connect-timeout 20 -o "$HOME/bison-src/bison.tar.xz" \
+              "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz" || \
+            curl -fL --retry 3 --connect-timeout 20 -o "$HOME/bison-src/bison.tar.xz" \
+              "https://mirrors.kernel.org/gnu/bison/bison-3.8.2.tar.xz"
+            tar -xJf "$HOME/bison-src/bison.tar.xz" -C "$HOME/bison-src"
+            ( cd "$HOME/bison-src/bison-3.8.2" && \
+              ./configure --prefix="$HOME/.local" --disable-nls && \
+              make -j4 && make install )
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          meson --version
+          bison --version | head -1
+          flex --version
+
+      - name: Build the core
+        run: |
+          set -o pipefail
+          bash Core/build-core-ios.sh "$PWD/build-core" 2>&1 | tee build-core.log
+
+      - name: Show the QEMU log
+        if: failure()
+        run: |
+          if [ -f build-core/husk/build/logs/qemu.log ]; then
+            echo "### QEMU log (tail)" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -60 build-core/husk/build/logs/qemu.log >> "$GITHUB_STEP_SUMMARY" || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -120 build-core/husk/build/logs/qemu.log
+          fi
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          echo "### Core build errors" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|ERROR|FAILED|fatal error|undefined symbol" build-core.log \
+            | sort -u | head -80 >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the library
+        run: |
+          set -euo pipefail
+          for arch in aarch64 x86_64; do
+            for suffix in "" "-jit"; do
+              LIB="build-core/out/libqemu-system-${arch}${suffix}.dylib"
+              test -f "$LIB"
+              file "$LIB"
+              nm -gU "$LIB" | grep -q "_qemu_main$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_framebuffer$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_copy_frame$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_touch$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_key$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_quit$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_is_interpreter$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_prepare_jit$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_set_jit_mapping$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_get_jit_mapping$"
+              nm -gU "$LIB" | grep -q "_ephone_qemu_jit_route$"
+            done
+            # The second build leaves the JIT configuration in _husk_build.
+            CONFIG_H="build-core/husk/third_party/build/qemu-10.0.12-utm/_husk_build/config-host.h"
+            test -f "$CONFIG_H"
+            if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+CONFIG_TCG_INTERPRETER([[:space:]]+1)?[[:space:]]*$' "$CONFIG_H"; then
+              echo "The JIT build is unexpectedly a TCG interpreter build" >&2
+              exit 1
+            fi
+            if cmp -s "build-core/out/libqemu-system-${arch}.dylib" "build-core/out/libqemu-system-${arch}-jit.dylib"; then
+              echo "The interpreter and JIT dylibs are identical for ${arch}" >&2
+              exit 1
+            fi
+          done
+          test -f build-core/out/pcbios/bios-256k.bin
+          test -f build-core/out/pcbios/vgabios-stdvga.bin
+          ls -lh build-core/out build-core/out/pcbios
+
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-build-logs
+          path: |
+            build-core.log
+            build-core/husk/build/logs/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload the core
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-ios-core
+          path: build-core/out/*
+          if-no-files-found: error
+          retention-days: 30
