@@ -51,3 +51,12 @@ The diagnostics branch includes `.github/workflows/app-check.yml`, which runs na
 - Post-merge diagnostic IPA build: run [52910270586](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52910270586) is running on `main` at merge commit `eb0605e00da2c4f74ddab958617894766a6dcd6f`.
 
 No modified IPA has been declared ready for installation. Simulator/build validation and on-device emulator validation are separate gates. The diagnostic source has passed simulator compilation; the merged diagnostic IPA must finish packaging verification and then be tested on a physical iPhone. The underlying QEMU startup fault remains undiagnosed until its captured stderr is examined.
+
+
+### Post-merge diagnostic IPA
+
+- Workflow: [52910270586](https://github.com/Intlsolve/ePhone-Enhanced/actions/runs/52910270586), commit `eb0605e00da2c4f74ddab958617894766a6dcd6f`.
+- Linux ASan/UBSan engine tests and tar.gz tests passed.
+- macOS project generation, Swift package resolution, ZIP CRC tests, QEMU core download/embedding, app archive, ad-hoc signing with `get-task-allow`, IPA packaging, payload verification and artifact upload passed.
+- Artifact: `ePhone-adhoc-ipa`, SHA-256 `0187f723038eb0b3e03b3ecbd3ad81bb023db0ddce4215ddb0ac4c639c18f889`.
+- The build is ready for device diagnostic testing. No on-device QEMU boot has yet confirmed the underlying failure or a fix.
